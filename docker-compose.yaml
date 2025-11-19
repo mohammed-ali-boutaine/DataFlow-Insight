@@ -25,9 +25,18 @@ services:
       - JUPYTER_ENABLE_LAB=yes
       - GRANT_SUDO=yes
     volumes:
+      # Data directories
       - ./data:/home/jovyan/work/data
+      - ./models:/home/jovyan/work/models  # Model storage mapping
+      
+      # Notebook files
       - ./load.ipynb:/home/jovyan/work/load.ipynb
       - ./notebooks:/home/jovyan/work/notebooks
+      - ./doc:/home/jovyan/work/doc
+      
+      # Configuration files
+      - ./requirements.txt:/home/jovyan/work/requirements.txt
+      - ./info.md:/home/jovyan/work/info.md
     depends_on:
       - mongodb
     networks:
