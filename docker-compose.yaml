@@ -1,7 +1,26 @@
-version: '3.8'
-
 services:
-  # MongoDB service
+  # PostgreSQL database for predictions
+  postgres:
+    image: postgres:16
+    container_name: dataflow-insight-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: dataflow_insight
+      POSTGRES_USER: dataflow_user
+      POSTGRES_PASSWORD: dataflow_pass
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres_init:/docker-entrypoint-initdb.d
+    networks:
+      - dataflow-insight-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dataflow_user -d dataflow_insight"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # MongoDB service for aggregated insights
   mongodb:
     image: mongo:7.0
     container_name: dataflow-insight-mongo
@@ -13,37 +32,136 @@ services:
       - mongodb_data:/data/db
     networks:
       - dataflow-insight-net
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/test --quiet
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
-  # Jupyter with PySpark
+  # FastAPI service for data generation and WebSocket streaming
+  fastapi:
+    build: ./fastapi_app
+    container_name: dataflow-insight-fastapi
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./models:/models
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - dataflow-insight-net
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # WebSocket to TCP Bridge
+  websocket-bridge:
+    build: ./spark_app
+    container_name: dataflow-insight-bridge
+    ports:
+      - "9999:9999"
+    depends_on:
+      fastapi:
+        condition: service_healthy
+    networks:
+      - dataflow-insight-net
+    command: python /home/jovyan/work/websocket_tcp_bridge.py
+    restart: unless-stopped
+
+  # Jupyter with PySpark for development and batch processing
   jupyter:
-    build: .
+    build: ./spark_app
     container_name: dataflow-insight-jupyter
     ports:
       - "8888:8888"  # Jupyter
-      - "4041:4040"  # Spark UI
+      - "4040:4040"  # Spark UI
     environment:
       - JUPYTER_ENABLE_LAB=yes
       - GRANT_SUDO=yes
     volumes:
-      # Data directories
       - ./data:/home/jovyan/work/data
-      - ./models:/home/jovyan/work/models  # Model storage mapping
-      
-      # Notebook files
-      - ./load.ipynb:/home/jovyan/work/load.ipynb
-      - ./notebooks:/home/jovyan/work/notebooks
-      - ./doc:/home/jovyan/work/doc
-      
-      # Configuration files
-      - ./requirements.txt:/home/jovyan/work/requirements.txt
-      - ./info.md:/home/jovyan/work/info.md
+      - ./models:/home/jovyan/work/models
+      - ./spark_app:/home/jovyan/work
     depends_on:
-      - mongodb
+      mongodb:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
     networks:
       - dataflow-insight-net
 
+  # Spark Streaming service
+  spark-streaming:
+    build: ./spark_app
+    container_name: dataflow-insight-spark-streaming
+    ports:
+      - "4041:4040"  # Spark UI for streaming
+    volumes:
+      - ./models:/home/jovyan/work/models
+      - ./spark_app:/home/jovyan/work
+    depends_on:
+      websocket-bridge:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    networks:
+      - dataflow-insight-net
+    command: >
+      bash -c "sleep 30 &&
+      spark-submit --packages org.postgresql:postgresql:42.6.0,org.mongodb.spark:mongo-spark-connector_2.12:10.2.0
+      /home/jovyan/work/spark_streaming.py"
+    restart: unless-stopped
+
+  # Streamlit Dashboard
+  streamlit:
+    build: ./streamlit_app
+    container_name: dataflow-insight-streamlit
+    ports:
+      - "8501:8501"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - dataflow-insight-net
+    restart: unless-stopped
+
+  # Airflow (for orchestration)
+  airflow:
+    image: apache/airflow:2.8.0-python3.11
+    container_name: dataflow-insight-airflow
+    ports:
+      - "8080:8080"
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://dataflow_user:dataflow_pass@postgres/dataflow_insight
+      - AIRFLOW__CORE__FERNET_KEY=FB0o_zt4e3Ziq3LdUUO7F2Z95cvFFx16hU8jTeR1ASM=
+      - AIRFLOW__CORE__LOAD_EXAMPLES=False
+      - AIRFLOW__WEBSERVER__EXPOSE_CONFIG=True
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - airflow_logs:/opt/airflow/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      fastapi:
+        condition: service_healthy
+    networks:
+      - dataflow-insight-net
+    command: >
+      bash -c "airflow db init &&
+      airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com || true &&
+      airflow webserver & airflow scheduler"
+
 volumes:
+  postgres_data:
   mongodb_data:
+  airflow_logs:
 
 networks:
   dataflow-insight-net:
